@@ -156,4 +156,42 @@ mod tests {
             Login::Rejected("opaque-login")
         );
     }
+
+    /// Each malformed field of the handshake or the hello makes the login opaque.
+    #[test]
+    fn malformed_logins_are_opaque() {
+        const OPAQUE: Login = Login::Rejected("opaque-login");
+        let framed = |body: &[u8]| {
+            let mut frame = vec![body.len() as u8];
+            frame.extend_from_slice(body);
+            frame
+        };
+        let bad = [0x80; 5];
+        let after = |head: &[u8]| framed(&[head, &bad].concat());
+        for (what, bytes) in [
+            ("packet id", framed(&[0x01, 0x00])),
+            ("protocol version", after(&[0x00])),
+            ("host length", after(&[0x00, 0x04])),
+            ("long host", framed(&[0x00, 0x04, 0xfe, 0x05])),
+            ("intent", after(&[0x00, 0x04, 0x01, b'h', 0, 0])),
+            (
+                "trailing bytes",
+                framed(&[0x00, 0x04, 0x01, b'h', 0, 0, 2, 0]),
+            ),
+            ("unknown intent", framed(&[0x00, 0x04, 0x01, b'h', 0, 0, 3])),
+        ] {
+            assert_eq!(inspect(&bytes, 1 << 24), OPAQUE, "{what}");
+        }
+        for (what, hello) in [
+            ("frame length", bad.to_vec()),
+            ("hello id", framed(&[0x01, 0x00])),
+            ("name length", after(&[0x00])),
+            ("long name", framed(&[0x00, 49])),
+            ("short uuid", framed(&[0x00, 1, b'a', 0])),
+        ] {
+            let mut bytes = handshake(767, "h", 2);
+            bytes.extend(hello);
+            assert_eq!(inspect(&bytes, 1 << 24), OPAQUE, "{what}");
+        }
+    }
 }

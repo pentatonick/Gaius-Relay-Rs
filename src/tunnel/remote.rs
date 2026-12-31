@@ -747,4 +747,17 @@ mod tests {
         let joined = Instant::now() - JOIN_PLAY_WINDOW - Duration::from_secs(1);
         assert_eq!(backlog_bound(&connection, Some(joined)), GAME_BACKLOG_BYTES);
     }
+
+    #[test]
+    fn write_errors_use_node_codes() {
+        for (kind, text) in [
+            (io::ErrorKind::ConnectionReset, "write ECONNRESET"),
+            (io::ErrorKind::BrokenPipe, "write EPIPE"),
+            (io::ErrorKind::TimedOut, "write ETIMEDOUT"),
+            (io::ErrorKind::ConnectionAborted, "write ECONNABORTED"),
+        ] {
+            assert_eq!(io_message("write", &kind.into()), text);
+        }
+        assert_eq!(io_message("write", &io::Error::other("odd")), "odd");
+    }
 }

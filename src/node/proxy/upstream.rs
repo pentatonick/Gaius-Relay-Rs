@@ -394,8 +394,24 @@ impl Upstream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// An upstream client that connects to `address` for `host`, so the fixed Mojang hosts can be served locally.
+    pub(in crate::node::proxy) fn resolving(
+        policy: Arc<policy::Settings>,
+        host: &str,
+        address: SocketAddr,
+    ) -> Upstream {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve(host, address)
+            .build()
+            .unwrap();
+        Upstream { client, policy }
+    }
 
     fn policy() -> policy::Settings {
         policy::Settings {

@@ -214,4 +214,21 @@ mod tests {
         assert_eq!(rosters.telemetry.published.get(), 1);
         assert_eq!(rosters.telemetry.cleared.get(), 1);
     }
+
+    #[test]
+    fn a_full_roster_refuses_and_a_full_inbox_is_counted() {
+        let rosters = Rosters::default();
+        let alex = descriptor("Alex");
+        // Nobody reads this inbox: it takes one announcement.
+        let (inbox, _unread) = mpsc::channel(1);
+        for tunnel in 0..MAXIMUM_ROSTER_MEMBERS as u64 {
+            let joined = rosters.join("a:1", tunnel, inbox.clone(), None, "Bob", "00");
+            assert!(matches!(joined, Joined::Roster(_)));
+        }
+        assert!(rosters.telemetry.send_errors.get() > 0);
+        let joined = rosters.join("a:1", 999, inbox, Some(&alex), "Alex", &alex.uuid);
+        assert_eq!(joined, Joined::Full);
+        assert_eq!(rosters.sizes(), (1, MAXIMUM_ROSTER_MEMBERS));
+        assert_eq!(rosters.telemetry.rejected()["roster-full"], 1);
+    }
 }

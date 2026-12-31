@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -79,7 +81,11 @@ pub async fn connect_ws(relay: &Relay) -> Client {
 
 /// Opens a tunnel to `port` on 127.0.0.1 and waits for `connected`.
 pub async fn tunnel(relay: &Relay, port: u16) -> Client {
-    let mut ws = connect_ws(relay).await;
+    tunnel_at(relay.address, port).await
+}
+
+pub async fn tunnel_at(address: SocketAddr, port: u16) -> Client {
+    let mut ws = try_connect(address).await.expect("websocket");
     ws.send(Message::text(format!(
         r#"{{"type":"connect","host":"127.0.0.1","port":{port},"token":"secret"}}"#
     )))
@@ -204,8 +210,12 @@ pub async fn wait_for(label: &str, mut condition: impl FnMut() -> bool) {
 
 /// One HTTP/1.1 request over a raw socket; returns the status line, headers and body.
 pub async fn http(relay: &Relay, request: &str) -> (u16, String, String) {
+    http_at(relay.address, request).await
+}
+
+pub async fn http_at(address: SocketAddr, request: &str) -> (u16, String, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = TcpStream::connect(relay.address).await.unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response)).await;
@@ -233,4 +243,136 @@ pub async fn manifest(relay: &Relay) -> serde_json::Value {
 /// The `runtime` object of the manifest.
 pub async fn runtime(relay: &Relay) -> serde_json::Value {
     manifest(relay).await["runtime"].clone()
+}
+
+/// The relay binary as a child process; dropped through its graceful shutdown.
+pub struct Process {
+    child: Child,
+    pub address: SocketAddr,
+    stdout: Arc<Mutex<Vec<String>>>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = writeln!(self.child.stdin.as_mut().unwrap(), "graceful-shutdown");
+        let _ = self.child.wait();
+    }
+}
+
+impl Process {
+    /// Waits for a stdout line that contains `needle`.
+    pub async fn logged(&self, needle: &str) {
+        wait_for(needle, || {
+            let lines = self.stdout.lock().unwrap();
+            lines.iter().any(|line| line.contains(needle))
+        })
+        .await;
+    }
+}
+
+/// Starts the binary with only `env`, the token `secret` and a free port. Coverage builds write their profile where
+/// `LLVM_PROFILE_FILE` says, so that variable is passed on.
+pub fn relay_process(env: &[(&str, &str)]) -> Process {
+    use std::io::BufRead;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_relay-node-rs"));
+    command.arg("node").env_clear();
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
+    let mut child = command
+        .env("GAIUS_BRIDGE_PORT", port.to_string())
+        .env("GAIUS_BRIDGE_TOKEN", "secret")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    // The first line is written once the listener is bound.
+    let first = lines.next().unwrap().unwrap();
+    assert!(first.contains("listening on"), "{first}");
+    let stdout = Arc::new(Mutex::new(vec![first]));
+    let log = Arc::clone(&stdout);
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            log.lock().unwrap().push(line);
+        }
+    });
+    Process {
+        child,
+        address: SocketAddr::from(([127, 0, 0, 1], port)),
+        stdout,
+    }
+}
+
+/// One upstream answer: wait, write `bytes`, keep the connection open for `hold`, close.
+#[derive(Clone, Default)]
+pub struct Reply {
+    pub delay: Duration,
+    pub bytes: Vec<u8>,
+    pub hold: Duration,
+}
+
+pub fn reply(head: &str, body: &[u8]) -> Reply {
+    let mut bytes = format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n").into_bytes();
+    bytes.extend_from_slice(body);
+    Reply {
+        bytes,
+        ..Reply::default()
+    }
+}
+
+pub fn ok(body: &[u8]) -> Reply {
+    reply(&format!("200 OK\r\ncontent-length: {}", body.len()), body)
+}
+
+pub struct Upstream {
+    pub port: u16,
+    hits: Arc<AtomicUsize>,
+    pub requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Upstream {
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+/// Answers the nth connection with the nth reply; the last one repeats.
+pub async fn upstream(replies: Vec<Reply>) -> Upstream {
+    let (listener, port) = tcp_fixture().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (counter, log) = (Arc::clone(&hits), Arc::clone(&requests));
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let reply = replies[index.min(replies.len() - 1)].clone();
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut request = vec![0u8; 8192];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request[..read]).to_lowercase());
+                tokio::time::sleep(reply.delay).await;
+                let _ = socket.write_all(&reply.bytes).await;
+                tokio::time::sleep(reply.hold).await;
+            });
+        }
+    });
+    Upstream {
+        port,
+        hits,
+        requests,
+    }
 }

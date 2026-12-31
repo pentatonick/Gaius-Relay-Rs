@@ -6,10 +6,20 @@ use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_relay-node-rs");
 
+/// The binary with an empty environment. Coverage builds write their profile where `LLVM_PROFILE_FILE` says, so
+/// that variable alone survives.
+fn command() -> Command {
+    let mut command = Command::new(BINARY);
+    command.env_clear();
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
+    command
+}
+
 fn run(args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
-    let output = Command::new(BINARY)
+    let output = command()
         .args(args)
-        .env_clear()
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
@@ -68,9 +78,8 @@ fn free_port() -> u16 {
 
 fn start(env: &[(&str, &str)]) -> (Child, Vec<String>) {
     let port = free_port().to_string();
-    let mut child = Command::new(BINARY)
+    let mut child = command()
         .arg("node")
-        .env_clear()
         .env("GAIUS_BRIDGE_PORT", &port)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
@@ -147,4 +156,37 @@ fn open_relay_warning() {
          GAIUS_ALLOWED_HOSTS=* (any destination host); GAIUS_ALLOWED_PORTS=<unset> (any destination port); \
          GAIUS_ALLOW_PRIVATE_TARGETS (private and loopback destinations)."
     );
+}
+
+/// Explicit `*` ports are reported as such, and restricting hosts drops the two host-dependent warnings.
+#[test]
+fn open_relay_warning_lists_only_what_is_open() {
+    let (mut child, lines) = start(&[
+        ("GAIUS_ALLOWED_ORIGINS", "*"),
+        ("GAIUS_ALLOWED_HOSTS", "mc.example.com,play.example.com"),
+        ("GAIUS_ALLOWED_PORTS", "*"),
+        ("GAIUS_BRIDGE_TOKEN", "t"),
+    ]);
+    assert_eq!(
+        lines[1],
+        "Allowed Minecraft hosts: mc.example.com, play.example.com"
+    );
+    writeln!(child.stdin.as_mut().unwrap(), "graceful-shutdown").unwrap();
+    wait(&mut child);
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert_eq!(
+        stderr.trim(),
+        "Open relay settings: GAIUS_ALLOWED_ORIGINS=* (any page, and clients that send no Origin); \
+         GAIUS_ALLOWED_PORTS=* (any destination port)."
+    );
+}
+
+#[test]
+fn an_occupied_port_fails_startup() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let (code, stdout, stderr) = run(&["node"], &[("GAIUS_BRIDGE_PORT", &port)]);
+    assert_eq!((code, stdout.as_str()), (1, ""));
+    assert!(stderr.starts_with("Error: listen "), "{stderr}");
 }
