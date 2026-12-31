@@ -5,6 +5,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::{ProtoError, ProtoErrorKind};
 use tokio::sync::{OnceCell, watch};
 
 use super::srv::SrvRecord;
@@ -280,14 +282,20 @@ impl Resolver {
                 })
                 .collect()),
             Err(error) => {
+                // hickory reports every failure response as "no records found" and keeps its response code.
+                let server_failed = matches!(
+                    error.proto().map(ProtoError::kind),
+                    Some(ProtoErrorKind::NoRecordsFound {
+                        response_code: ResponseCode::ServFail,
+                        ..
+                    })
+                );
                 let code = if error.is_nx_domain() {
                     "ENOTFOUND"
+                } else if server_failed {
+                    "ESERVFAIL"
                 } else if error.is_no_records_found() {
-                    if error.to_string().contains("ServFail") {
-                        "ESERVFAIL"
-                    } else {
-                        "ENODATA"
-                    }
+                    "ENODATA"
                 } else if error.to_string().to_lowercase().contains("timed out") {
                     "ETIMEOUT"
                 } else {
@@ -365,6 +373,7 @@ mod tests {
     #[test]
     fn transient_codes() {
         assert!(DnsError::new("EAI_AGAIN", "x").is_transient());
+        assert!(DnsError::new("ESERVFAIL", "x").is_transient());
         assert!(!DnsError::new("ENOTFOUND", "x").is_transient());
     }
 
@@ -535,13 +544,12 @@ mod tests {
         );
     }
 
-    /// SERVFAIL is left out: it is reported as `ENODATA` today, because hickory's error text does not name the
-    /// response code that `query_srv` looks for.
     #[tokio::test]
     async fn srv_failures_use_node_codes() {
         for (rcode, code) in [
             (Some(3), "ENOTFOUND"),
             (Some(0), "ENODATA"),
+            (Some(2), "ESERVFAIL"),
             (None, "ETIMEOUT"),
         ] {
             let resolver = srv_resolver(rcode, &[]).await;
