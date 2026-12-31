@@ -114,6 +114,46 @@ mod tests {
         let v6: IpAddr = "::2".parse().unwrap();
         assert_eq!(interleave(&[v6, v4a, v4b]), vec![v6, v4a, v4b]);
         assert_eq!(interleave(&[v4a, v4b, v6]), vec![v4a, v6, v4b]);
+        assert_eq!(interleave(&[]), Vec::<IpAddr>::new());
+    }
+
+    #[test]
+    fn errors_use_node_codes() {
+        for (kind, code) in [
+            (io::ErrorKind::ConnectionRefused, "ECONNREFUSED"),
+            (io::ErrorKind::ConnectionReset, "ECONNRESET"),
+            (io::ErrorKind::TimedOut, "ETIMEDOUT"),
+            (io::ErrorKind::HostUnreachable, "EHOSTUNREACH"),
+            (io::ErrorKind::NetworkUnreachable, "ENETUNREACH"),
+            (io::ErrorKind::AddrNotAvailable, "EADDRNOTAVAIL"),
+            (io::ErrorKind::PermissionDenied, "EACCES"),
+            (io::ErrorKind::Other, "ECONNREFUSED"),
+        ] {
+            assert_eq!(error_code(&kind.into()), code);
+        }
+    }
+
+    /// Without a stagger wait: the refused first address hands over at once, also from IPv6 to IPv4.
+    #[tokio::test]
+    async fn a_refused_address_falls_through_to_the_next() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addresses = ["::1".parse().unwrap(), "127.0.0.1".parse().unwrap()];
+        let stream = connect_addresses(&addresses, port, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(stream.peer_addr().unwrap().is_ipv4());
+        drop(listener);
+        let error = connect_addresses(&addresses[..1], port, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with("connect E"), "{error}");
+        assert_eq!(
+            connect_addresses(&[], port, Duration::from_secs(5))
+                .await
+                .unwrap_err(),
+            ConnectError::Failed("No addresses to connect to".into())
+        );
     }
 
     #[tokio::test]

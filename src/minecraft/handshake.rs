@@ -131,4 +131,23 @@ pub(crate) mod tests {
         assert!(!is_definitely_not_handshake(&[0x05]));
         assert!(is_definitely_not_handshake(&[0x80; 5]));
     }
+
+    #[test]
+    fn malformed_fields_are_opaque() {
+        let bad = [0x80; 5];
+        let framed = |body: &[u8]| {
+            let mut frame = vec![body.len() as u8];
+            frame.extend_from_slice(body);
+            frame
+        };
+        for (what, bytes) in [
+            ("frame length", bad.to_vec()),
+            ("packet id", framed(&[0x01, 0x00])),
+            ("protocol version", framed(&[&[0x00][..], &bad].concat())),
+            ("host length", framed(&[&[0x00, 0x04][..], &bad].concat())),
+            ("host past the frame", framed(&[0x00, 0x04, 0x09, b'h'])),
+        ] {
+            assert_eq!(inspect_handshake(&bytes, 1 << 24), Sniff::Opaque, "{what}");
+        }
+    }
 }

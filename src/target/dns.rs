@@ -5,6 +5,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::{ProtoError, ProtoErrorKind};
 use tokio::sync::{OnceCell, watch};
 
 use super::srv::SrvRecord;
@@ -280,14 +282,20 @@ impl Resolver {
                 })
                 .collect()),
             Err(error) => {
+                // hickory reports every failure response as "no records found" and keeps its response code.
+                let server_failed = matches!(
+                    error.proto().map(ProtoError::kind),
+                    Some(ProtoErrorKind::NoRecordsFound {
+                        response_code: ResponseCode::ServFail,
+                        ..
+                    })
+                );
                 let code = if error.is_nx_domain() {
                     "ENOTFOUND"
+                } else if server_failed {
+                    "ESERVFAIL"
                 } else if error.is_no_records_found() {
-                    if error.to_string().contains("ServFail") {
-                        "ESERVFAIL"
-                    } else {
-                        "ENODATA"
-                    }
+                    "ENODATA"
                 } else if error.to_string().to_lowercase().contains("timed out") {
                     "ETIMEOUT"
                 } else {
@@ -365,6 +373,7 @@ mod tests {
     #[test]
     fn transient_codes() {
         assert!(DnsError::new("EAI_AGAIN", "x").is_transient());
+        assert!(DnsError::new("ESERVFAIL", "x").is_transient());
         assert!(!DnsError::new("ENOTFOUND", "x").is_transient());
     }
 
@@ -409,5 +418,153 @@ mod tests {
         cache.prune(now);
         assert_eq!(cache.entries.len(), MAXIMUM_CACHE_ENTRIES);
         assert_eq!(cache.position("live|0"), None, "oldest entry evicted first");
+    }
+
+    #[tokio::test]
+    async fn a_public_address_is_cached() {
+        let resolver = Resolver::new(0, 0);
+        let expected: Vec<IpAddr> = vec!["8.8.8.8".parse().unwrap()];
+        for host in ["8.8.8.8", " 8.8.8.8 "] {
+            assert_eq!(resolver.lookup_public(host).await.unwrap()[..], expected);
+        }
+        assert_eq!(resolver.stats(), (1, 1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn an_unresolvable_name_is_not_found_and_not_cached() {
+        let resolver = Resolver::new(0, 0);
+        // A NUL byte fails in the standard library, before any DNS traffic.
+        for error in [
+            resolver.lookup_any("a\0b").await.unwrap_err(),
+            resolver.lookup_public("a\0b").await.unwrap_err(),
+        ] {
+            assert_eq!(error.code, "ENOTFOUND");
+        }
+        assert_eq!(resolver.stats().0, 0);
+    }
+
+    #[tokio::test]
+    async fn only_transient_errors_are_retried_up_to_the_limit() {
+        let resolver = Resolver::new(2, 1);
+        for (code, succeed_at, calls, ok) in [
+            ("EAI_AGAIN", 2, 2, true),
+            ("EAI_AGAIN", 9, 3, false),
+            ("ENOTFOUND", 2, 1, false),
+        ] {
+            let count = Counter::new();
+            let result = resolver
+                .with_retries("test", || {
+                    count.inc();
+                    std::future::ready(if count.get() >= succeed_at {
+                        Ok(())
+                    } else {
+                        Err(DnsError::new(code, "failed"))
+                    })
+                })
+                .await;
+            assert_eq!((result.is_ok(), count.get()), (ok, calls), "{code}");
+        }
+    }
+
+    /// A resolver that asks a local DNS server. The server answers every query with the response code `rcode` and
+    /// the SRV `records` `(priority, weight, port, target)`, or not at all when `rcode` is `None`.
+    async fn srv_resolver(
+        rcode: Option<u8>,
+        records: &'static [(u16, u16, u16, &'static str)],
+    ) -> Resolver {
+        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+        use hickory_resolver::name_server::TokioConnectionProvider;
+        use hickory_resolver::proto::xfer::Protocol;
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            loop {
+                let (read, from) = socket.recv_from(&mut query).await.unwrap();
+                let Some(rcode) = rcode else { continue };
+                // The question: a name ending in a zero label, then type and class.
+                let name_len = query[12..read].iter().position(|&b| b == 0).unwrap() + 1;
+                let mut answer = query[..2].to_vec();
+                answer.extend([0x81, 0x80 | rcode, 0, 1, 0, records.len() as u8, 0, 0, 0, 0]);
+                answer.extend_from_slice(&query[12..12 + name_len + 4]);
+                for (priority, weight, port, target) in records {
+                    let mut data = Vec::new();
+                    for field in [priority, weight, port] {
+                        data.extend(field.to_be_bytes());
+                    }
+                    for label in target.split('.').filter(|label| !label.is_empty()) {
+                        data.push(label.len() as u8);
+                        data.extend_from_slice(label.as_bytes());
+                    }
+                    data.push(0);
+                    // The question's name, type SRV, class IN, a 60 s TTL and the length.
+                    answer.extend([0xc0, 12, 0, 33, 0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+                    answer.extend(data);
+                }
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+        let mut config = ResolverConfig::new();
+        config.add_name_server(NameServerConfig::new(address, Protocol::Udp));
+        let mut builder = hickory_resolver::TokioResolver::builder_with_config(
+            config,
+            TokioConnectionProvider::default(),
+        );
+        builder.options_mut().timeout = Duration::from_millis(200);
+        builder.options_mut().attempts = 0;
+        let resolver = Resolver::new(0, 0);
+        resolver.inner.srv.set(Some(builder.build())).unwrap();
+        resolver
+    }
+
+    const SRV_NAME: &str = "_minecraft._tcp.mc.example.";
+
+    #[tokio::test]
+    async fn srv_records_are_read_from_the_dns_answer() {
+        let resolver = srv_resolver(
+            Some(0),
+            &[(5, 10, 25566, "play.mc.example"), (6, 0, 1, ".")],
+        )
+        .await;
+        let mut records = resolver.srv(SRV_NAME).await.unwrap();
+        records.sort_by_key(|record| record.priority);
+        let record = |name: &str, port, priority, weight| SrvRecord {
+            name: name.into(),
+            port,
+            priority,
+            weight,
+        };
+        assert_eq!(
+            records,
+            [
+                record("play.mc.example", 25566, 5, 10),
+                record(".", 1, 6, 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn srv_failures_use_node_codes() {
+        for (rcode, code) in [
+            (Some(3), "ENOTFOUND"),
+            (Some(0), "ENODATA"),
+            (Some(2), "ESERVFAIL"),
+            (None, "ETIMEOUT"),
+        ] {
+            let resolver = srv_resolver(rcode, &[]).await;
+            let error = resolver.srv(SRV_NAME).await.unwrap_err();
+            assert_eq!(
+                (error.code, error.message),
+                (code, format!("querySrv {code} {SRV_NAME}"))
+            );
+        }
+        let resolver = Resolver::new(0, 0);
+        resolver.inner.srv.set(None).unwrap();
+        assert_eq!(
+            resolver.srv(SRV_NAME).await.unwrap_err().code,
+            "ECONNREFUSED",
+            "no system resolver configuration"
+        );
     }
 }

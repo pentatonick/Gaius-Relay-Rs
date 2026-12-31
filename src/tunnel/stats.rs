@@ -156,3 +156,29 @@ pub fn epoch_millis() -> u64 {
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalives_are_counted_per_profile_and_phase() {
+        let stats = Stats::new();
+        let profile = versions::ALL[1];
+        stats.record_keepalive(profile, false);
+        assert_eq!(
+            stats.keepalive_max_gap_millis.get(),
+            0,
+            "the first keepalive has no gap"
+        );
+        stats.keepalive_last_at.set(epoch_millis() - 5_000);
+        stats.record_keepalive(profile, true);
+        stats.record_keepalive(profile, true);
+        assert!(stats.keepalive_max_gap_millis.get() >= 5_000);
+        assert_eq!(stats.proxied_keepalives.get(), 3);
+        let counts = |counters: &[Counter; PROFILES]| counters.each_ref().map(Counter::get);
+        assert_eq!(counts(&stats.profiles.configuration), [0, 1, 0, 0]);
+        assert_eq!(counts(&stats.profiles.play), [0, 2, 0, 0]);
+        assert_eq!(counts(&stats.profiles.selected), [0; PROFILES]);
+    }
+}
